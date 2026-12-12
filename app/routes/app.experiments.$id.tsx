@@ -52,6 +52,39 @@ import {
 
 import { buildExperimentCompletionSnapshot } from "../services/experiment-knowledge.server";
 
+const EXPERIMENT_DECISIONS = [
+  "DEPLOY_TREATMENT",
+  "KEEP_CONTROL",
+  "ITERATE",
+  "RETEST",
+  "CONTINUE_TEST",
+  "NO_ACTION",
+  "OTHER",
+] as const;
+
+type ExperimentDecisionInput =
+  (typeof EXPERIMENT_DECISIONS)[number];
+
+function isExperimentDecision(
+  value: string,
+): value is ExperimentDecisionInput {
+  return EXPERIMENT_DECISIONS.some(
+    (decision) => decision === value,
+  );
+}
+
+function optionalText(
+  value: FormDataEntryValue | null,
+) {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const trimmed = value.trim();
+
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export const action = async ({
   request,
   params,
@@ -60,15 +93,7 @@ export const action = async ({
   await authenticate.admin(request);
   const formData = await request.formData();
 
-  const nextStatus = formData.get("status");
-  const completionConfirmed =
-    formData.get("completionConfirmed") === "true";
-
-  if (!isExperimentStatus(nextStatus)) {
-    throw new Response("Invalid experiment status", {
-      status: 400,
-    });
-  }
+  const intent = formData.get("intent");
 
   const experiment = await prisma.experiment.findFirst({
     where: {
@@ -84,6 +109,124 @@ export const action = async ({
     throw new Response("Experiment not found", {
       status: 404,
     });
+  }
+
+  if (intent === "SAVE_KNOWLEDGE") {
+    if (experiment.status !== "COMPLETED") {
+      throw new Response(
+        "Experiment knowledge can only be saved after completion.",
+        { status: 400 },
+      );
+    }
+
+    const expectedUpdatedAt =
+      formData.get("expectedUpdatedAt");
+
+    if (
+      typeof expectedUpdatedAt !== "string" ||
+      Number.isNaN(
+        new Date(expectedUpdatedAt).getTime(),
+      )
+    ) {
+      throw new Response(
+        "Missing or invalid experiment version.",
+        { status: 400 },
+      );
+    }
+
+    const rawDecision =
+      optionalText(formData.get("decision"));
+
+    if (
+      rawDecision !== null &&
+      !isExperimentDecision(rawDecision)
+    ) {
+      throw new Response(
+        "Invalid experiment decision.",
+        { status: 400 },
+      );
+    }
+
+    const rawRevenueImpact =
+      optionalText(formData.get("revenueImpact"));
+
+    let revenueImpact: number | null = null;
+
+    if (rawRevenueImpact !== null) {
+      revenueImpact = Number(rawRevenueImpact);
+
+      if (!Number.isFinite(revenueImpact)) {
+        throw new Response(
+          "Revenue impact must be a valid number.",
+          { status: 400 },
+        );
+      }
+    }
+
+    const revenueImpactCurrency =
+      optionalText(
+        formData.get("revenueImpactCurrency"),
+      )?.toUpperCase() ?? null;
+
+    if (
+      revenueImpactCurrency !== null &&
+      !/^[A-Z]{3}$/.test(revenueImpactCurrency)
+    ) {
+      throw new Response(
+        "Revenue impact currency must use a three-letter currency code.",
+        { status: 400 },
+      );
+    }
+
+    const update =
+      await prisma.experiment.updateMany({
+        where: {
+          id: experiment.id,
+          shop: session.shop,
+          status: "COMPLETED",
+          updatedAt: new Date(expectedUpdatedAt),
+        },
+        data: {
+          decision: rawDecision,
+          revenueImpact,
+          revenueImpactCurrency:
+            revenueImpact === null
+              ? null
+              : revenueImpactCurrency,
+          learning:
+            optionalText(
+              formData.get("learning"),
+            ),
+          followUp:
+            optionalText(
+              formData.get("followUp"),
+            ),
+        },
+      });
+
+    if (update.count !== 1) {
+      throw new Response(
+        "Experiment changed while this knowledge record was being edited. Reload and try again.",
+        { status: 409 },
+      );
+    }
+
+    return {
+      ok: true,
+      intent: "SAVE_KNOWLEDGE",
+    };
+  }
+
+  const nextStatus = formData.get("status");
+
+  const completionConfirmed =
+    formData.get("completionConfirmed") === "true";
+
+  if (!isExperimentStatus(nextStatus)) {
+    throw new Response(
+      "Invalid experiment status",
+      { status: 400 },
+    );
   }
 
   if (
@@ -609,6 +752,236 @@ const variantComparisonData =
             : "Not saved"}</s-paragraph>
           <s-paragraph>Recommendation title: {experiment.recommendationTitle?.trim() || "Not saved"}</s-paragraph>
           <s-paragraph>Recommendation rationale: {experiment.recommendationRationale?.trim() || "Not saved"}</s-paragraph>
+        </s-section>
+      ) : null}
+      {experiment.status === "COMPLETED" ? (
+        <s-section heading="Decision and learning">
+          <s-paragraph>
+            Record what the business decided and what
+            should carry forward into future experiments.
+            CRO Partner preserves this separately from the
+            statistical result and recommendation.
+          </s-paragraph>
+
+          <Form method="post">
+            <input
+              type="hidden"
+              name="intent"
+              value="SAVE_KNOWLEDGE"
+            />
+
+            <input
+              type="hidden"
+              name="expectedUpdatedAt"
+              value={new Date(
+                experiment.updatedAt,
+              ).toISOString()}
+            />
+
+            <div
+              style={{
+                display: "grid",
+                gap: "18px",
+                marginTop: "16px",
+                maxWidth: "760px",
+              }}
+            >
+              <label
+                style={{
+                  display: "grid",
+                  gap: "6px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                }}
+              >
+                Merchant decision
+
+                <select
+                  name="decision"
+                  defaultValue={
+                    experiment.decision ?? ""
+                  }
+                  style={{
+                    padding: "9px 10px",
+                    border: "1px solid #8a8a8a",
+                    borderRadius: "8px",
+                    background: "#ffffff",
+                    fontSize: "14px",
+                  }}
+                >
+                  <option value="">
+                    Not recorded
+                  </option>
+                  <option value="DEPLOY_TREATMENT">
+                    Deploy treatment
+                  </option>
+                  <option value="KEEP_CONTROL">
+                    Keep control
+                  </option>
+                  <option value="ITERATE">
+                    Iterate
+                  </option>
+                  <option value="RETEST">
+                    Retest
+                  </option>
+                  <option value="CONTINUE_TEST">
+                    Continue test
+                  </option>
+                  <option value="NO_ACTION">
+                    No action
+                  </option>
+                  <option value="OTHER">
+                    Other
+                  </option>
+                </select>
+              </label>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns:
+                    "minmax(0, 1fr) 120px",
+                  gap: "12px",
+                }}
+              >
+                <label
+                  style={{
+                    display: "grid",
+                    gap: "6px",
+                    fontSize: "13px",
+                    fontWeight: 600,
+                  }}
+                >
+                  Revenue impact
+
+                  <input
+                    type="number"
+                    step="0.01"
+                    name="revenueImpact"
+                    defaultValue={
+                      experiment.revenueImpact ??
+                      ""
+                    }
+                    placeholder="Optional"
+                    style={{
+                      padding: "9px 10px",
+                      border:
+                        "1px solid #8a8a8a",
+                      borderRadius: "8px",
+                      fontSize: "14px",
+                    }}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "grid",
+                    gap: "6px",
+                    fontSize: "13px",
+                    fontWeight: 600,
+                  }}
+                >
+                  Currency
+
+                  <input
+                    type="text"
+                    name="revenueImpactCurrency"
+                    maxLength={3}
+                    defaultValue={
+                      experiment
+                        .revenueImpactCurrency ??
+                      results?.currency ??
+                      ""
+                    }
+                    placeholder="USD"
+                    style={{
+                      padding: "9px 10px",
+                      border:
+                        "1px solid #8a8a8a",
+                      borderRadius: "8px",
+                      fontSize: "14px",
+                      textTransform: "uppercase",
+                    }}
+                  />
+                </label>
+              </div>
+
+              <label
+                style={{
+                  display: "grid",
+                  gap: "6px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                }}
+              >
+                Learning
+
+                <textarea
+                  name="learning"
+                  rows={4}
+                  defaultValue={
+                    experiment.learning ?? ""
+                  }
+                  placeholder="What did this experiment teach us?"
+                  style={{
+                    padding: "10px",
+                    border: "1px solid #8a8a8a",
+                    borderRadius: "8px",
+                    fontSize: "14px",
+                    lineHeight: 1.5,
+                    resize: "vertical",
+                  }}
+                />
+              </label>
+
+              <label
+                style={{
+                  display: "grid",
+                  gap: "6px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                }}
+              >
+                Follow-up
+
+                <textarea
+                  name="followUp"
+                  rows={3}
+                  defaultValue={
+                    experiment.followUp ?? ""
+                  }
+                  placeholder="What should happen next?"
+                  style={{
+                    padding: "10px",
+                    border: "1px solid #8a8a8a",
+                    borderRadius: "8px",
+                    fontSize: "14px",
+                    lineHeight: 1.5,
+                    resize: "vertical",
+                  }}
+                />
+              </label>
+
+              <div>
+                <button
+                  type="submit"
+                  style={{
+                    appearance: "none",
+                    border: "1px solid #202020",
+                    borderRadius: "8px",
+                    background: "#202020",
+                    color: "#ffffff",
+                    padding: "9px 14px",
+                    fontSize: "13px",
+                    fontWeight: 650,
+                    cursor: "pointer",
+                  }}
+                >
+                  Save decision and learning
+                </button>
+              </div>
+            </div>
+          </Form>
         </s-section>
       ) : null}
       <s-section heading="Variants">

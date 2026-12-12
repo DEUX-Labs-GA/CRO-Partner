@@ -249,3 +249,209 @@ describe("saved completion snapshot display", () => {
     expect(savedSection(await renderDetail(saved, "RUNNING"))).toBeUndefined();
   });
 });
+
+describe("experiment decision and learning", () => {
+  const completedExperiment = {
+    ...experiment,
+    status: "COMPLETED",
+    updatedAt: new Date("2026-11-17T02:00:00Z"),
+  };
+
+  function knowledgeRequest(
+    overrides: Record<string, string> = {},
+  ) {
+    return new Request(
+      "https://example.test/app/experiments/experiment-1?shop=example.myshopify.com&host=test-host",
+      {
+        method: "POST",
+        body: new URLSearchParams({
+          intent: "SAVE_KNOWLEDGE",
+          expectedUpdatedAt:
+            completedExperiment.updatedAt.toISOString(),
+          decision: "ITERATE",
+          revenueImpact: "1250.50",
+          revenueImpactCurrency: "usd",
+          learning:
+            "Customers responded equally to both experiences.",
+          followUp:
+            "Test a stronger value proposition next.",
+          ...overrides,
+        }),
+      },
+    );
+  }
+
+  function runKnowledgeAction(
+    overrides: Record<string, string> = {},
+  ) {
+    return action({
+      request: knowledgeRequest(overrides),
+      params: {
+        id: completedExperiment.id,
+      },
+      context: {},
+    } as any);
+  }
+
+  beforeEach(() => {
+    mocks.findFirst.mockResolvedValue(
+      completedExperiment,
+    );
+  });
+
+  it("saves merchant decision and learning for a completed experiment", async () => {
+    mocks.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    await expect(
+      runKnowledgeAction(),
+    ).resolves.toEqual({
+      ok: true,
+      intent: "SAVE_KNOWLEDGE",
+    });
+
+    expect(
+      mocks.updateMany,
+    ).toHaveBeenCalledExactlyOnceWith({
+      where: {
+        id: completedExperiment.id,
+        shop: completedExperiment.shop,
+        status: "COMPLETED",
+        updatedAt:
+          completedExperiment.updatedAt,
+      },
+      data: {
+        decision: "ITERATE",
+        revenueImpact: 1250.5,
+        revenueImpactCurrency: "USD",
+        learning:
+          "Customers responded equally to both experiences.",
+        followUp:
+          "Test a stronger value proposition next.",
+      },
+    });
+
+    expect(
+      mocks.snapshot,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("rejects knowledge edits before experiment completion", async () => {
+    mocks.findFirst.mockResolvedValue({
+      ...experiment,
+      status: "RUNNING",
+    });
+
+    await expect(
+      runKnowledgeAction(),
+    ).rejects.toMatchObject({
+      status: 400,
+    });
+
+    expect(
+      mocks.updateMany,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid merchant knowledge values", async () => {
+    await expect(
+      runKnowledgeAction({
+        decision: "SHIP_IT",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+    });
+
+    await expect(
+      runKnowledgeAction({
+        revenueImpact: "not-a-number",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+    });
+
+    await expect(
+      runKnowledgeAction({
+        revenueImpactCurrency: "US",
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+    });
+
+    expect(
+      mocks.updateMany,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("allows optional merchant knowledge fields to be cleared", async () => {
+    mocks.updateMany.mockResolvedValue({
+      count: 1,
+    });
+
+    await expect(
+      runKnowledgeAction({
+        decision: "",
+        revenueImpact: "",
+        revenueImpactCurrency: "",
+        learning: "   ",
+        followUp: "",
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      intent: "SAVE_KNOWLEDGE",
+    });
+
+    expect(
+      mocks.updateMany,
+    ).toHaveBeenCalledExactlyOnceWith({
+      where: {
+        id: completedExperiment.id,
+        shop: completedExperiment.shop,
+        status: "COMPLETED",
+        updatedAt:
+          completedExperiment.updatedAt,
+      },
+      data: {
+        decision: null,
+        revenueImpact: null,
+        revenueImpactCurrency: null,
+        learning: null,
+        followUp: null,
+      },
+    });
+  });
+
+  it("rejects stale merchant knowledge edits with HTTP 409", async () => {
+    mocks.updateMany.mockResolvedValue({
+      count: 0,
+    });
+
+    await expect(
+      runKnowledgeAction(),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
+
+    expect(
+      mocks.updateMany,
+    ).toHaveBeenCalledExactlyOnceWith({
+      where: {
+        id: completedExperiment.id,
+        shop: completedExperiment.shop,
+        status: "COMPLETED",
+        updatedAt:
+          completedExperiment.updatedAt,
+      },
+      data: {
+        decision: "ITERATE",
+        revenueImpact: 1250.5,
+        revenueImpactCurrency: "USD",
+        learning:
+          "Customers responded equally to both experiences.",
+        followUp:
+          "Test a stronger value proposition next.",
+      },
+    });
+  });
+});
