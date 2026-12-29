@@ -16,7 +16,7 @@ export default function App() {
   const { apiKey } = useLoaderData<typeof loader>();
 
   return (
-    <AppProvider embedded apiKey={apiKey}>
+    <AppProvider apiKey={apiKey} polarisUrl="https://cdn.shopify.com/shopifycloud/polaris.js">
       <s-app-nav>
         <s-link href="/app">Overview</s-link>
         <s-link href="/app/analytics">Analytics</s-link>
