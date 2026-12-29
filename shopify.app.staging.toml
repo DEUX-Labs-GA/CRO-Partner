@@ -30,3 +30,7 @@ automatically_update_urls_on_dev = false
 url = "/api/experiment-runtime"
 subpath = "cro-partner"
 prefix = "apps"
+
+[network_access]
+allowed_sources = ["https://cro-partner-production.up.railway.app"]
+allowed_navigation_hosts = []
