@@ -11,7 +11,57 @@
   const ASSIGNMENT_STORAGE_PREFIX = "cro_partner_assignment:";
 
   const productContext = readProductContext();
-  const visitorId = getOrCreateVisitorId();
+  let visitorId = null;
+  let revoked = false;
+  const ownedKeys = new Set();
+  const pendingTimers = new Set();
+  let activeObserver = null;
+  let renderedTreatment = null;
+  function analyticsAllowed() {
+    try {
+      return !revoked && window.Shopify?.customerPrivacy?.analyticsProcessingAllowed?.() === true;
+    } catch { return false; }
+  }
+  function canEnroll() {
+    return Boolean(productContext?.id) && analyticsAllowed();
+  }
+  function schedule(callback, delay) {
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      if (canEnroll()) callback();
+    }, delay);
+    pendingTimers.add(id);
+    return id;
+  }
+  function revoke() {
+    revoked = true;
+    activeObserver?.disconnect();
+    for (const timer of pendingTimers) window.clearTimeout(timer);
+    pendingTimers.clear();
+    if (renderedTreatment) {
+      const { element, key, original, value } = renderedTreatment;
+      if (element.dataset.croPartnerRender === key) {
+        if (element.textContent === value) element.textContent = original;
+        delete element.dataset.croPartnerRender;
+        delete element.dataset.croPartnerOriginalText;
+      }
+    }
+    // Remove only keys exclusively owned by CRO Partner, including older assignments.
+    for (const storageName of ["localStorage", "sessionStorage"]) {
+      try {
+        const storage = window[storageName];
+        for (let i = storage.length - 1; i >= 0; i--) {
+          const key = storage.key(i);
+          if (key?.startsWith(ASSIGNMENT_STORAGE_PREFIX) || key?.startsWith("cro_partner_exposure:")) storage.removeItem(key);
+        }
+        for (const key of ownedKeys) storage.removeItem(key);
+      } catch { /* Storage may be unavailable. */ }
+    }
+    try { document.cookie = VISITOR_COOKIE + "=; Path=/; Max-Age=0; SameSite=Lax"; } catch {}
+    runtimeContext.visitorId = null;
+    runtimeContext.activeExperiment = null;
+    visitorId = null;
+  }
 
   const runtimeContext = {
     initialized: true,
@@ -25,7 +75,13 @@
 
   shopifyNamespace.croPartner = runtimeContext;
 
-  loadActiveExperiment();
+  // Do not enroll on a late grant: wait for the next eligible page navigation.
+  if (canEnroll()) {
+    document.addEventListener("visitorConsentCollected", () => {
+      if (!analyticsAllowed() && !revoked) revoke();
+    });
+    loadActiveExperiment();
+  }
 
   async function loadActiveExperiment() {
     try {
@@ -41,11 +97,12 @@
         },
       );
 
-      if (!response.ok) {
+      if (!response.ok || !canEnroll()) {
         return;
       }
 
       const payload = await response.json();
+      if (!canEnroll()) return;
       const activeExperiment = payload?.activeExperiment;
 
       if (
@@ -74,6 +131,7 @@
 
       const experimentConfig = {
         id: activeExperiment.trackingKey,
+        controlId: controlVariant.id,
         databaseExperimentId: activeExperiment.experimentId,
         productId: activeExperiment.productId,
         variants: [
@@ -113,17 +171,20 @@
   }
 
   function runActiveExperiment(experimentConfig) {
-    if (!productContext) {
+    if (!canEnroll()) {
       return;
     }
 
     if (
-      String(productContext.id) !==
-      String(experimentConfig.productId)
+      normalizeProductId(productContext.id) !== normalizeProductId(experimentConfig.productId) ||
+      !normalizeProductId(experimentConfig.productId)
     ) {
       return;
     }
 
+    visitorId = getOrCreateVisitorId();
+    if (!visitorId || !canEnroll()) return;
+    runtimeContext.visitorId = visitorId;
     const assignment = assignExperiment(
       experimentConfig.id,
       experimentConfig.variants,
@@ -147,7 +208,7 @@
       rendered: false,
     };
 
-    if (assignment.variantId === "control") {
+    if (assignment.variantId === experimentConfig.controlId) {
       runtimeContext.activeExperiment.rendered = true;
       publishExposure(runtimeAssignment);
       return;
@@ -179,11 +240,12 @@
 
     let observer = null;
 
-    const timeoutId = window.setTimeout(() => {
+    const timeoutId = schedule(() => {
       observer?.disconnect();
     }, 5000);
 
     observer = new MutationObserver(() => {
+      if (!canEnroll()) { observer.disconnect(); return; }
       if (!renderVariant(assignment, variant)) {
         return;
       }
@@ -192,6 +254,7 @@
       window.clearTimeout(timeoutId);
     });
 
+    activeObserver = observer;
     observer.observe(root, {
       childList: true,
       subtree: true,
@@ -199,6 +262,7 @@
   }
 
   function renderVariant(assignment, variant) {
+    if (!canEnroll()) return false;
     if (
       variant.changeType !== "REPLACE_TEXT" ||
       typeof variant.value !== "string" ||
@@ -228,6 +292,7 @@
         targetElement.textContent?.trim() ?? "";
     }
 
+    renderedTreatment = { element: targetElement, key: renderKey, original: targetElement.textContent, value: variant.value };
     targetElement.textContent = variant.value;
     targetElement.dataset.croPartnerRender = renderKey;
 
@@ -254,6 +319,7 @@
     assignment,
     attempt = 0,
   ) {
+    if (!canEnroll()) return;
     const exposureExperimentId =
       assignment.databaseExperimentId ?? assignment.experimentId;
     const exposureVariantId =
@@ -270,7 +336,7 @@
         return;
       }
     } catch {
-      // Continue even if session storage is unavailable.
+      return;
     }
 
     if (
@@ -278,7 +344,7 @@
       typeof window.Shopify.analytics.publish !== "function"
     ) {
       if (attempt < 50) {
-        window.setTimeout(() => {
+        schedule(() => {
           publishExposure(
             assignment,
             attempt + 1,
@@ -289,22 +355,15 @@
       return;
     }
 
-    window.Shopify.analytics.publish(
+    // Set the dedup marker only after Shopify accepts publication.
+    Promise.resolve(window.Shopify.analytics.publish(
       "cro_partner:experiment_exposure",
-      {
-        experimentId: exposureExperimentId,
-        variantId: exposureVariantId,
-      },
-    );
-
-    try {
-      window.sessionStorage.setItem(
-        exposureKey,
-        exposureVariantId,
-      );
-    } catch {
-      // Exposure was still published.
-    }
+      { experimentId: exposureExperimentId, variantId: exposureVariantId },
+    )).then((accepted) => {
+      if (accepted === false || !canEnroll()) return;
+      window.sessionStorage.setItem(exposureKey, exposureVariantId);
+      ownedKeys.add(exposureKey);
+    }).catch(() => { /* No false successful marker on rejection. */ });
   }
 
   function findProductTitle() {
@@ -351,6 +410,7 @@
   }
 
   function getOrCreateVisitorId() {
+    if (!canEnroll()) return null;
     const existingVisitorId = readCookie(VISITOR_COOKIE);
 
     if (existingVisitorId) {
@@ -365,11 +425,11 @@
       365,
     );
 
-    return visitorId;
+    return readCookie(VISITOR_COOKIE) === visitorId ? visitorId : null;
   }
 
   function getAssignment(experimentId) {
-    if (!experimentId) {
+    if (!canEnroll() || !experimentId) {
       return null;
     }
 
@@ -401,17 +461,24 @@
 
   function assignExperiment(experimentId, variantIds) {
     if (
-      !experimentId ||
+      !canEnroll() || !visitorId || !experimentId ||
       !Array.isArray(variantIds) ||
       variantIds.length < 1
     ) {
       return null;
     }
 
+    try {
+      const probe = "cro_partner_exposure:storage-probe";
+      window.sessionStorage.setItem(probe, "1");
+      const usable = window.sessionStorage.getItem(probe) === "1";
+      window.sessionStorage.removeItem(probe);
+      if (!usable) return null;
+    } catch { return null; }
     const existingAssignment = getAssignment(experimentId);
 
     if (
-      existingAssignment &&
+      existingAssignment && existingAssignment.visitorId === visitorId &&
       variantIds.includes(existingAssignment.variantId)
     ) {
       return existingAssignment;
@@ -431,15 +498,12 @@
       `${ASSIGNMENT_STORAGE_PREFIX}${experimentId}`;
 
     try {
-      window.localStorage.setItem(
-        storageKey,
-        JSON.stringify(assignment),
-      );
+      window.localStorage.setItem(storageKey, JSON.stringify(assignment));
+      ownedKeys.add(storageKey);
+      if (window.localStorage.getItem(storageKey) !== JSON.stringify(assignment)) return null;
+
     } catch {
-      /*
-       * Assignment still works for this page even if storage
-       * is unavailable. Persistence will simply be lost.
-       */
+      return null;
     }
 
     return assignment;
@@ -510,13 +574,24 @@
     const structuredProduct = readStructuredProduct();
 
     return {
-      id: analyticsProduct?.id ?? structuredProduct?.id ?? null,
+      id: normalizeProductId(analyticsProduct?.id),
       handle:
         analyticsProduct?.handle ??
         structuredProduct?.handle ??
         null,
       url: window.location.href,
     };
+  }
+
+  function normalizeProductId(id) {
+    if (typeof id === "number") {
+      if (!Number.isSafeInteger(id) || id <= 0) return null;
+      id = String(id);
+    }
+    if (typeof id !== "string") return null;
+    if (/^[1-9][0-9]*$/.test(id)) return "gid://shopify/Product/" + id;
+    // Match the typed ID as an opaque string; don't parse or order the suffix.
+    return /^gid:\/\/shopify\/Product\/[^/?#\s]+$/.test(id) ? id : null;
   }
 
   function getPageType() {
@@ -559,7 +634,7 @@
 
       return product
         ? {
-            id: product.sku ?? null,
+            id: null,
             handle: product.url
               ? product.url.split("/").pop()
               : null,

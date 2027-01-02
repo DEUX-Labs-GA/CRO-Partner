@@ -465,7 +465,7 @@ const {
     }));    
 
   const statistics =
-    controlResult && treatmentResult
+    !results.measurementHold && controlResult && treatmentResult
       ? calculateExperimentStatistics({
           control: {
             visitors: controlResult.visitors,
@@ -998,7 +998,13 @@ const variantComparisonData =
           Analysis below is recalculated using current data and may differ from
           the saved completion snapshot.
         </s-paragraph>
-        {!results ? (
+        {results?.measurementHold ? (
+          <s-paragraph>
+            Measurement integrity HOLD. {results.unresolvedOrders} conflicting orders and {results.missingOrderEvents} events without order identity.
+            Revenue or currency integrity may also be unresolved. Preserve the exposure count ({results.totalExposedVisitors}) but do not interpret excluded outcomes as zero conversions.
+            Performance metrics and recommendations are withheld until resolved.
+          </s-paragraph>
+        ) : !results ? (
           <s-paragraph>
             Results tracking has not been connected to this experiment yet.
           </s-paragraph>
@@ -1023,9 +1029,11 @@ const variantComparisonData =
               />
 
               <MetricCard
-                label="Purchases"
+                label="Purchasing visitors"
                 value={totalPurchases.toLocaleString()}
               />
+
+              <MetricCard label="Unique orders" value={results.uniqueOrders?.toLocaleString() ?? "Not available"} />
 
               <MetricCard
                 label="Conversion rate"

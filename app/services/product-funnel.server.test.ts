@@ -13,6 +13,7 @@ function event(
   options: {
     productId?: string | null;
     value?: number | null;
+    orderId?: string | null;
   } = {},
 ) {
   const value = options.value ?? null;
@@ -21,6 +22,7 @@ function event(
     eventName,
     clientId,
     productId: options.productId ?? null,
+    orderId: options.orderId ?? null,
     value,
     currency: value === null ? null : "USD",
     occurredAt: new Date(occurredAt),
@@ -38,7 +40,7 @@ describe("product funnel", () => {
           "checkout_completed",
           "visitor-1",
           "2026-09-10T10:03:00Z",
-          { value: 100 },
+          { value: 100, orderId: "synthetic-order-1" },
         ),
       ],
       windowStart,
@@ -61,13 +63,13 @@ describe("product funnel", () => {
           "checkout_completed",
           "visitor-1",
           "2026-09-10T10:02:00Z",
-          { value: 100 },
+          { value: 100, orderId: "synthetic-order-1" },
         ),
         event(
           "checkout_completed",
           "visitor-2",
           "2026-09-10T10:03:00Z",
-          { value: 200 },
+          { value: 200, orderId: "synthetic-order-2" },
         ),
       ],
       windowStart,
@@ -131,7 +133,7 @@ describe("product funnel", () => {
           "checkout_completed",
           "visitor-1",
           "2026-09-10T10:03:00Z",
-          { value: 100 },
+          { value: 100, orderId: "synthetic-order-1" },
         ),
 
         event(
@@ -151,7 +153,7 @@ describe("product funnel", () => {
           "checkout_completed",
           "visitor-2",
           "2026-09-10T11:03:00Z",
-          { value: 200 },
+          { value: 200, orderId: "synthetic-order-2" },
         ),
       ],
       windowStart,
@@ -187,7 +189,7 @@ describe("product funnel", () => {
           "checkout_completed",
           "visitor-1",
           "2026-09-10T10:03:00Z",
-          { value: 100 },
+          { value: 100, orderId: "synthetic-order-1" },
         ),
       ],
       windowStart,

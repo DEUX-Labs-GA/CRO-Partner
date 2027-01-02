@@ -104,7 +104,7 @@ const funnel =
   );
 
   const detected =
-    detectFunnelOpportunities(funnel);
+    (funnel.measurementHold || funnel.previousPeriod.measurementHold) ? [] : detectFunnelOpportunities(funnel);
 
   const opportunity =
     detected.find(
@@ -342,6 +342,11 @@ export default function AnalyticsPage() {
         </s-paragraph>
       </s-section>
 
+      {funnel.measurementHold || funnel.previousPeriod.measurementHold ? (
+        <s-section heading="Measurement integrity HOLD">
+          <s-paragraph>Order identity, attribution or currency integrity is unresolved in the current or comparison period. Performance metrics and opportunities are withheld; tracked visitors: {funnel.trackedVisitors}.</s-paragraph>
+        </s-section>
+      ) : <>
       <s-stack direction="inline" gap="base">
       <s-section heading="Tracked visitors">
         <s-paragraph>{funnel.trackedVisitors}</s-paragraph>
@@ -355,7 +360,7 @@ export default function AnalyticsPage() {
         </s-paragraph>
       </s-section>
 
-      <s-section heading="Purchases">
+      <s-section heading="Purchasing visitors">
         <s-paragraph>{funnel.purchases}</s-paragraph>
         <s-paragraph>
           {formatComparison(
@@ -367,6 +372,7 @@ export default function AnalyticsPage() {
         </s-paragraph>
       </s-section>
 
+      <s-section heading="Unique orders"><s-paragraph>{funnel.uniqueOrders}</s-paragraph></s-section>
       <s-section heading="PDP conversion rate">
         <s-paragraph>
           {formatPercent(funnel.overallConversionRate)}
@@ -384,7 +390,7 @@ export default function AnalyticsPage() {
         <s-section
           heading={
             isProductFiltered
-              ? "Attributed revenue"
+              ? "Visitor-path order revenue"
               : "Tracked revenue"
           }
         >
@@ -579,6 +585,7 @@ export default function AnalyticsPage() {
         )}
       </s-section>      
 
+      </>}
       <s-section heading="About this data">
         {isProductFiltered ? (
           <s-paragraph>
