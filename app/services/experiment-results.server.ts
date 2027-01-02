@@ -1,4 +1,5 @@
 import prisma from "../db.server";
+import { inspectOrders, sumMoney, type OrderEvidence } from "./order-integrity";
 
 const EXPOSURE_EVENT = "cro_partner:experiment_exposure";
 
@@ -30,6 +31,7 @@ type VariantResult = {
   purchases: number;
   conversionRate: number | null;
   revenue: number;
+  uniqueOrders: number;
   revenuePerVisitor: number | null;
 };
 
@@ -101,13 +103,25 @@ export async function loadExperimentResults(
     },
   });
 
-  return summarizeExperimentResults(events, experimentId);
+  const orderIds = [...new Set(events.map(event => event.orderId).filter((id): id is string => Boolean(id)))];
+  const orderEvidence: OrderEvidence[] = [];
+  for (let i = 0; i < orderIds.length; i += 500) {
+    orderEvidence.push(...await prisma.behaviorEvent.findMany({
+      where: { shop, eventName: "checkout_completed", orderId: { in: orderIds.slice(i, i + 500) } },
+      select: { eventName: true, clientId: true, orderId: true, value: true, currency: true, occurredAt: true },
+    }));
+  }
+  return summarizeExperimentResults(events, experimentId, orderEvidence);
 }
 
 export function summarizeExperimentResults(
   events: ExperimentResultEvent[],
   experimentId: string,
+  orderEvidence: OrderEvidence[] = [],
 ) {
+  const { orders, conflicts } = inspectOrders([...events, ...orderEvidence]);
+  const unresolved = new Set<string>();
+  let missingOrderEvents = 0;
   const sortedEvents = [...events].sort(
     (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
   );
@@ -196,13 +210,11 @@ export function summarizeExperimentResults(
       addedToCart: boolean;
       checkoutStarted: boolean;
       purchased: boolean;
-      revenue: number;
-      orderIds: Set<string>;
-      purchaseEventIds: Set<string>;
+      acceptedOrders: ExperimentResultEvent[];
     }
   >();
 
-  let currency: string | null = null;
+  const acceptedOrderIds = new Set<string>();
 
   for (const event of sortedEvents) {
     if (
@@ -241,9 +253,7 @@ export function summarizeExperimentResults(
         addedToCart: false,
         checkoutStarted: false,
         purchased: false,
-        revenue: 0,
-        orderIds: new Set<string>(),
-        purchaseEventIds: new Set<string>(),
+        acceptedOrders: [],
       };
 
     if (event.eventName === "product_added_to_cart") {
@@ -255,27 +265,13 @@ export function summarizeExperimentResults(
     }
 
     if (event.eventName === "checkout_completed") {
+      if (!event.orderId) { missingOrderEvents++; continue; }
+      if (conflicts.has(event.orderId)) { unresolved.add(event.orderId); continue; }
+      if (orders.get(event.orderId)?.occurredAt.getTime() !== event.occurredAt.getTime() ||
+          acceptedOrderIds.has(event.orderId)) continue;
+      acceptedOrderIds.add(event.orderId);
       outcome.purchased = true;
-
-      /*
-       * Prefer order ID for revenue deduplication. Fall back to event ID
-       * when Shopify does not provide an order ID.
-       */
-      const alreadyCounted = event.orderId
-        ? outcome.orderIds.has(event.orderId)
-        : outcome.purchaseEventIds.has(event.eventId);
-
-      if (!alreadyCounted) {
-        outcome.revenue += event.value ?? 0;
-
-        if (event.orderId) {
-          outcome.orderIds.add(event.orderId);
-        } else {
-          outcome.purchaseEventIds.add(event.eventId);
-        }
-
-        currency ??= event.currency;
-      }
+      outcome.acceptedOrders.push(event);
     }
 
     outcomesByClient.set(event.clientId, outcome);
@@ -293,12 +289,14 @@ export function summarizeExperimentResults(
   }
 
   const variants: VariantResult[] = [];
+  const money = sumMoney([...outcomesByClient.values()].flatMap(outcome => outcome.acceptedOrders));
+  let measurementHold = unresolved.size > 0 || missingOrderEvents > 0 || money.mixed;
 
   for (const [variantId, visitors] of variantVisitors) {
     let addedToCart = 0;
     let checkoutStarted = 0;
     let purchases = 0;
-    let revenue = 0;
+    const variantOrders: ExperimentResultEvent[] = [];
 
     for (const clientId of visitors) {
       const outcome = outcomesByClient.get(clientId);
@@ -319,9 +317,12 @@ export function summarizeExperimentResults(
         purchases += 1;
       }
 
-      revenue += outcome.revenue;
+      variantOrders.push(...outcome.acceptedOrders);
     }
 
+    const variantMoney = sumMoney(variantOrders);
+    measurementHold ||= variantMoney.mixed;
+    const revenue = money.mixed ? 0 : variantMoney.revenue;
     variants.push({
       variantId,
       visitors: visitors.size,
@@ -330,6 +331,7 @@ export function summarizeExperimentResults(
       purchases,
       conversionRate: rate(purchases, visitors.size),
       revenue,
+      uniqueOrders: variantOrders.length,
       revenuePerVisitor:
         visitors.size > 0 ? revenue / visitors.size : null,
     });
@@ -342,7 +344,11 @@ export function summarizeExperimentResults(
   return {
     experimentId,
     variants,
-    currency,
+    currency: money.currency,
+    uniqueOrders: acceptedOrderIds.size,
+    unresolvedOrders: unresolved.size,
+    missingOrderEvents,
+    measurementHold,
     totalExposedVisitors: exposureByClient.size,
     excludedAmbiguousVisitors: ambiguousClients.size,
   };

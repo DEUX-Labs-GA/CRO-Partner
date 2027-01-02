@@ -174,9 +174,12 @@ describe("saved completion snapshot display", () => {
         },
         results: {
           totalExposedVisitors: 20, excludedAmbiguousVisitors: 0, currency: "USD",
+          uniqueOrders: 0, unresolvedOrders: 0,
+          missingOrderEvents: 0, measurementHold: false,
           variants: ["control", "variant-a"].map(variantId => ({
             variantId, visitors: 10, purchases: 0, addedToCart: 0,
             checkoutStarted: 0, conversionRate: 0, revenue: 0, revenuePerVisitor: 0,
+            uniqueOrders: 0,
           })),
         },
         preAnalysis: {

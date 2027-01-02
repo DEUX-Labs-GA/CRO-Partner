@@ -1,4 +1,5 @@
 import prisma from "../db.server";
+import { inspectOrders, sumMoney, type OrderEvidence } from "./order-integrity";
 
 import {
   PRODUCT_FUNNEL_WINDOW_DAYS,
@@ -18,6 +19,7 @@ type FunnelEvent = {
   eventName: string;
   clientId: string | null;
   productId: string | null;
+  orderId?: string | null;
   value: number | null;
   currency: string | null;
   occurredAt: Date;
@@ -36,6 +38,7 @@ type FunnelStep = {
 type FunnelOptions = {
   selectedProductId?: string | null;
   windowDays?: ProductFunnelWindowDays;
+  orderEvidence?: OrderEvidence[];
 };
 
 export async function loadProductFunnel(
@@ -73,6 +76,7 @@ export async function loadProductFunnel(
       eventName: true,
       clientId: true,
       productId: true,
+      orderId: true,
       value: true,
       currency: true,
       occurredAt: true,
@@ -82,6 +86,15 @@ export async function loadProductFunnel(
     },
   });
 
+  // Include same-shop order evidence outside the reporting window and client filter.
+  const orderIds = [...new Set(events.map(event => event.orderId).filter((id): id is string => Boolean(id)))];
+  const orderEvidence: OrderEvidence[] = [];
+  for (let i = 0; i < orderIds.length; i += 500) {
+    orderEvidence.push(...await prisma.behaviorEvent.findMany({
+      where: { shop, eventName: "checkout_completed", orderId: { in: orderIds.slice(i, i + 500) } },
+      select: { eventName: true, clientId: true, orderId: true, value: true, currency: true, occurredAt: true },
+    }));
+  }
   const currentEvents = events.filter(
     (event) =>
       event.occurredAt >= windowStart &&
@@ -100,6 +113,7 @@ export async function loadProductFunnel(
     {
       selectedProductId,
       windowDays,
+      orderEvidence,
     },
   );
 
@@ -109,6 +123,7 @@ export async function loadProductFunnel(
     {
       selectedProductId,
       windowDays,
+      orderEvidence,
     },
   );
 
@@ -212,8 +227,10 @@ export function summarizeProductFunnel(
 
   const progressByClient = new Map<string, number>();
 
-  let revenue = 0;
-  let currency: string | null = null;
+  const { orders, conflicts } = inspectOrders([...events, ...(options.orderEvidence ?? [])]);
+  const accepted = new Map<string, FunnelEvent>();
+  const unresolved = new Set<string>();
+  let missingOrderEvents = 0;
 
   const sortedEvents = [...events].sort(
     (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
@@ -269,23 +286,26 @@ export function summarizeProductFunnel(
       continue;
     }
 
+    if (event.eventName === "checkout_completed") {
+      if (!event.orderId) { missingOrderEvents++; continue; }
+      if (conflicts.has(event.orderId)) { unresolved.add(event.orderId); continue; }
+      // Count the earliest consistent order only, even across reporting windows.
+      if (orders.get(event.orderId)?.occurredAt.getTime() !== event.occurredAt.getTime() ||
+          accepted.has(event.orderId)) continue;
+      accepted.set(event.orderId, event);
+    }
+
     visitorsByStage.get(event.eventName)?.add(event.clientId);
 
     if (currentStage < eventStage) {
       progressByClient.set(event.clientId, eventStage);
     }
 
-    /*
-     * Checkout-completed events currently do not contain
-     * line-item product IDs in CRO Partner's normalized payload.
-     * Product-level revenue is therefore visitor-path attributed.
-     */
-    if (event.eventName === "checkout_completed") {
-      revenue += event.value ?? 0;
-      currency ??= event.currency;
-    }
+
   }
 
+  const money = sumMoney([...accepted.values()]);
+  const measurementHold = unresolved.size > 0 || missingOrderEvents > 0 || money.mixed;
   const counts = {
     productViewed: visitorsByStage.get("product_viewed")?.size ?? 0,
     addedToCart: visitorsByStage.get("product_added_to_cart")?.size ?? 0,
@@ -326,8 +346,12 @@ export function summarizeProductFunnel(
 
   return {
     steps,
-    totalRevenue: revenue,
-    currency,
+    totalRevenue: money.revenue,
+    currency: money.currency,
+    uniqueOrders: accepted.size,
+    unresolvedOrders: unresolved.size,
+    missingOrderEvents,
+    measurementHold,
     trackedVisitors: counts.productViewed,
     purchases: counts.checkoutCompleted,
     overallConversionRate: rate(

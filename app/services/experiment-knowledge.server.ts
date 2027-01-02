@@ -74,6 +74,19 @@ export async function buildExperimentCompletionSnapshot({
           experiment.trackingKey,
         );
 
+  if (results.measurementHold) {
+    // Completion stops exposure, even if the data cannot support a decision.
+    return {
+      completedAt: new Date(),
+      resultOutcome: null,
+      resultSummary: "Measurement integrity HOLD — outcomes withheld.",
+      interpretation: "Order identity, attribution or currency integrity is unresolved.",
+      recommendationAction: null,
+      recommendationTitle: null,
+      recommendationRationale: null,
+    };
+  }
+
   const controlVariantId =
     experiment.variants.find(
       (variant) => variant.isControl,

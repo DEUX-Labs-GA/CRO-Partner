@@ -72,6 +72,7 @@ describe("experiment results", () => {
         conversionRate: 1,
         revenue: 600,
         revenuePerVisitor: 600,
+        uniqueOrders: 1,
       },
     ]);
     expect(result.currency).toBe("USD");
